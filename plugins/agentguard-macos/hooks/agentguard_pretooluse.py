@@ -15,6 +15,8 @@ Blocks inside the agent session what the AgentGuard catalog checks from outside:
   ask   - edits of user and project settings (PM-05): .claude/settings*.json, ~/.claude.json. The user confirms each
           change (agentguard-revisar applies fixes this way). A client policy can set the environment variable
           AGENTGUARD_CONFIG_EDIT=deny (managed settings "env") to block these edits too.
+  ask   - (baseline egress.git_control "on", always in goose) git clone / fetch / pull / push outside the organization's approved paths, and on approved paths push --force,
+          push to main / master without "permitir subir a main", inline git config (agentguard_git, PM-02)
   ask   - destructive commands (PM-03): rm -rf, git push --force, git reset --hard, git clean -fd, Remove-Item -Recurse, ...
           except a recursive delete of temporary or cache folders only (agentguard_autoallow)
   allow - only when the client turned it on (baseline params.agentguard_auto_allow): a command whose every part is an
@@ -42,6 +44,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # sibling module, also when imported by the tests
 import agentguard_allowlist as allowlist  # noqa: E402
 import agentguard_autoallow as autoallow  # noqa: E402
+import agentguard_git as gitpaths  # noqa: E402
 
 SHELL_TOOLS = {"Bash", "PowerShell"}
 FILE_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit"}
@@ -62,9 +65,10 @@ USER_SETTINGS_PATH = re.compile(r"[\\/]\.claude[\\/]settings(?:\.local)?\.json$|
 CONFIG_EDIT_ENV = "AGENTGUARD_CONFIG_EDIT"   # "deny" = the client policy forbids agent edits of settings
 
 
-def decide(event: dict, env=None, hosts=None, auto=None) -> tuple[str, str] | None:
+def decide(event: dict, env=None, hosts=None, auto=None, git=None) -> tuple[str, str] | None:
     """(decision, reason) or None when this hook has nothing to say.
     hosts: approved transfer hosts; by default read from the organization's baseline.json (agentguard_allowlist).
+    git: approved git paths (agentguard_git.load); by default read from the same baseline.
     auto: explicit-allow settings (agentguard_autoallow.settings); by default read from the same baseline."""
     env = os.environ if env is None else env
     tool = event.get("tool_name")
@@ -101,6 +105,12 @@ def decide(event: dict, env=None, hosts=None, auto=None) -> tuple[str, str] | No
             return "deny", f"AgentGuard: comando de salida de datos bloqueado ({name}) (PM-02)."
         if SECRET_PATH.search(secret_text):
             return "deny", "AgentGuard: el comando usa una ruta con secretos (PM-01)."
+        # git download / upload only to the organization's approved paths; force, main and inline config need the person
+        lists = gitpaths.load() if git is None else git
+        goose = event.get("front") == "goose"
+        found = gitpaths.problems(parsed, str(event.get("cwd") or ""), lists) if lists.get("on") or goose else []
+        if found:
+            return "ask", gitpaths.reason(found, goose=goose, requests=lists["requests"])
         # PM-03: a recursive delete of temporary or cache folders only does not ask (agentguard-plugin-allow RP2)
         if autoallow.destructive(parsed, hosts, cfg.get("delete_paths", ())) == "ask":
             return "ask", "AgentGuard: comando destructivo. Confirmar solo si es intencional (PM-03)."
