@@ -3,6 +3,8 @@
 - PM-03 for recursive deletes: a delete whose targets are ALL temporary or cache folders (/tmp/..., $env:TEMP,
   Local/Temp, __pycache__) does not ask, also inside the remote command of an approved ssh. A target that cannot be
   resolved (loop variable, pipe, "..") still asks. git push --force, reset --hard, clean, Format-Volume... always ask.
+- Production, an opt-in of the client (params.agentguard_confirm_production, the "Confirmar siempre" checkbox): a command
+  that names one of params.agentguard_production_names always asks, also inside an approved ssh (names_production).
 - Explicit allow, an opt-in of the client (baseline params.agentguard_auto_allow): "transfer" approves a command whose
   every part is an approved scp / sftp / ssh, a temporary delete or a read-only output filter; "transfer_y_comandos"
   also approves parts that start with a prefix of params.agentguard_allow_commands. Never with a word of
@@ -70,7 +72,8 @@ def expand_literals(command: str) -> str:
     """$H, ${H} and $H/... replaced by the value of a plain assignment of the same command (H=https://h,
     $k = "$HOME\\.ssh\\k"); $HOME and $env:USERPROFILE read as ~ (RP12.4). Anything else stays as it is."""
     text = re.sub(r"\$(?:\{HOME\}|HOME\b|env:USERPROFILE\b)", "~", command, flags=re.IGNORECASE)
-    names = {k: v for k, v in _assignments(text).items() if LITERAL_VALUE.match(v)}
+    twice = _reassigned(text)   # $H=a; use $H; $H=b: which value counts is not known, so $H stays as it is
+    names = {k: v for k, v in _assignments(text).items() if LITERAL_VALUE.match(v) and k not in twice}
     if not names:
         return text
     pattern = re.compile(r"\$\{?(" + "|".join(re.escape(k) for k in sorted(names, key=len, reverse=True)) +
@@ -83,7 +86,7 @@ def expand_literals(command: str) -> str:
 
 READ_ONLY = {"select-object", "select", "select-string", "sls", "where-object", "sort-object", "sort", "measure-object",
              "measure", "out-string", "out-null", "format-table", "ft", "format-list", "fl", "grep", "head", "tail",
-             "wc", "cut", "uniq"}
+             "wc", "cut", "uniq", "echo", "sleep", "write-output", "start-sleep", "pwd", "date"}   # 0.6.0: text and waits
 SHELL_WORDS = {"do", "then", "else", "{", "}", "try", "finally"}   # try { Remove-Item ... } (PowerShell)
 RM_SWITCHES = {"-recurse", "-force", "-confirm:$false", "-whatif", "-verbose"}
 RM_VALUED = {"-path", "-literalpath", "-erroraction", "-ea", "-include", "-exclude", "-filter"}
@@ -95,6 +98,20 @@ DOC_EXT = {"md", "markdown", "txt", "rst", "adoc", "html", "htm", "css", "json",
            "xml", "svg", "log"}
 CONFIG_DIRS = {".git", ".claude", ".github", ".gitlab", ".vscode", ".idea", ".husky", ".devcontainer", ".circleci"}
 AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", ".clinerules"}   # instructions for the agent itself
+
+
+def project_root(cwd: str, project: str | None) -> str:
+    """0.6.0: the folder of the session (CLAUDE_PROJECT_DIR, set by Claude Code) when the shell moved to one of its
+    subfolders; before, an edit outside that subfolder asked. A git worktree of .claude/worktrees is its own root.
+    A cwd outside the session folder stays as it is."""
+    here, root = (str(x or "").replace("\\", "/").rstrip("/") for x in (cwd, project))
+    git_bash = re.match(r"^/([a-zA-Z])(/.*)$", root)   # /c/Users/...: the same folder as C:/Users/...
+    if git_bash and re.match(r"^[a-zA-Z]:", here):
+        root = f"{git_bash.group(1)}:{git_bash.group(2)}"
+    if not here or root.count("/") < 2 or "/../" in here + "/" or not (here + "/").lower().startswith(root.lower() + "/"):
+        return cwd
+    worktree = re.match(r"^/\.claude/worktrees/[^/]+", here[len(root):], re.IGNORECASE)
+    return here[:len(root) + worktree.end()] if worktree else root
 
 
 def decide_doc_allow(path: str, cwd: str, cfg: dict) -> str | None:
@@ -147,7 +164,7 @@ def _words(raw, default) -> list[str]:
 def settings(path: Path | None = None) -> dict:
     """The explicit-allow parameters of the organization's baseline; everything "off" when it cannot be read."""
     off = {"mode": "off", "prefixes": [], "never": list(NEVER_DEFAULT), "edits": "docs", "webfetch": "off",
-           "webfetch_domains": [], "delete_paths": []}
+           "webfetch_domains": [], "delete_paths": [], "production": []}
     try:
         params = json.loads((path or allowlist.baseline_path()).read_text(encoding="utf-8"))["data"]["params"]
     except (OSError, ValueError, KeyError, TypeError):
@@ -159,6 +176,8 @@ def settings(path: Path | None = None) -> dict:
     out["delete_paths"] = [p.strip().replace("\\", "/").rstrip("/").lower() + "/" for p in raw
                            if isinstance(p, str) and valid_delete_path(p)
                            and not any(w in p.lower() for w in out["never"])][:MAX_DELETE_PATHS] if isinstance(raw, list) else []
+    if params.get("agentguard_confirm_production") is True:   # 0.6.0, independent of agentguard_auto_allow
+        out["production"] = [w for w in _words(params.get("agentguard_production_names"), []) if len(w) >= 4][:MAX_PRODUCTION]
     if params.get("agentguard_webfetch") in WEBFETCH_MODES:
         out["webfetch"] = params["agentguard_webfetch"]
         out["webfetch_domains"] = sorted(allowlist._hosts(params.get("agentguard_webfetch_domains")))[:MAX_WEBFETCH_DOMAINS]
@@ -170,6 +189,49 @@ def settings(path: Path | None = None) -> dict:
     out["mode"] = params["agentguard_auto_allow"]
     out["edits"] = "todo" if params.get("agentguard_allow_project_edits") == "todo" else "docs"
     return out
+
+
+MAX_PRODUCTION = 50
+# Local reads and git: naming production there (grep app_db_x docs/) touches nothing
+LOCAL_READS = READ_ONLY | {"cat", "ls", "dir", "rg", "sed", "awk", "find", "diff", "less", "more", "git", "get-content", "gc",
+                           "get-childitem", "gci", "test-path", "cd", "set-location", "pushd", "write-host", "printf"}
+
+
+def names_production(command: str, names: list[str]) -> str | None:
+    """The production name (from the client's list) that a command uses, or None. A whole name: app_db_x does
+    not match app_db_x2. Local reads and git do not count, unless they run something ($( ), find -exec)."""
+    if not names:
+        return None
+    pattern = re.compile(r"(?<![\w-])(?:" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) +
+                         r")(?![\w-])", re.IGNORECASE)
+    variables = _assignments(command)
+    for seg in allowlist.segments(command):
+        found = pattern.search(_expand(seg, variables))
+        if not found:
+            continue
+        try:
+            tokens = allowlist.tokenize(seg)
+        except ValueError:
+            return found.group(0).lower()   # not readable: ask
+        if re.match(r"^\$?\w+=", seg) and len(tokens) == 1 and not allowlist.runs_here(seg):
+            continue   # a plain variable: it counts where it is used
+        if len(tokens) == 3 and tokens[1] == "=" and tokens[0].startswith("$") and not allowlist.runs_here(seg):
+            continue
+        tool = allowlist._tool(tokens)[0]
+        if tool in LOCAL_READS and not allowlist.runs_here(seg) and not re.search(r"\s-(?:exec|execdir|ok|delete)\b", seg):
+            continue
+        return found.group(0).lower()
+    return None
+
+
+def _reassigned(command: str) -> set[str]:
+    """Variables that get more than one different value in the same command."""
+    seen, twice = {}, set()
+    for seg in allowlist.segments(command):
+        m = re.match(r"^(?:(?:export|local|do|then|else)\s+)*\$?(\w+)\s*=(?!=)\s*(.*)$", seg, re.DOTALL)
+        if m and seen.setdefault(m.group(1).lower(), m.group(2).strip("\"'")) != m.group(2).strip("\"'"):
+            twice.add(m.group(1).lower())
+    return twice
 
 
 def _assignments(command: str) -> dict:

@@ -74,10 +74,13 @@
   ],
   "forceLoginMethod": "claudeai",
   "requiredMinimumVersion": "2.1.179",
-  "cleanupPeriodDays": 30,
-  "desktopSessionCleanupPeriodDays": 30,
+  "cleanupPeriodDays": 14,
+  "desktopSessionCleanupPeriodDays": 14,
   "env": {
-    "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"
+    "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
+    "DISABLE_FEEDBACK_COMMAND": "1",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+    "DISABLE_ERROR_REPORTING": "1"
   },
   "sandbox": {
     "enabled": true,

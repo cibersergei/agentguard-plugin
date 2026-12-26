@@ -19,6 +19,8 @@ Blocks inside the agent session what the AgentGuard catalog checks from outside:
           push to main / master without "permitir subir a main", inline git config (agentguard_git, PM-02)
   ask   - destructive commands (PM-03): rm -rf, git push --force, git reset --hard, git clean -fd, Remove-Item -Recurse, ...
           except a recursive delete of temporary or cache folders only (agentguard_autoallow)
+  ask   - a command that names production (0.6.0): the client's checkbox "Confirmar siempre" and its list of names
+          (baseline params.agentguard_confirm_production, agentguard_production_names; agentguard_autoallow)
   allow - only when the client turned it on (baseline params.agentguard_auto_allow): a command whose every part is an
           approved transfer, a temporary delete, a read-only filter or an approved command prefix (agentguard_autoallow).
           Also Write / Edit of a document inside the project (.md, .txt, .html, .json...; agentguard_autoallow RP7),
@@ -89,6 +91,8 @@ def decide(event: dict, env=None, hosts=None, auto=None, git=None) -> tuple[str,
         if tool == "PowerShell":
             parsed = autoallow.powershell_literals(command)   # here-strings and backtick escapes (RP12.3)
             parsed = parsed.replace("\\$", "\\ $").replace('`"', '\\"').replace("`$", "\\$")
+            # $w='C:/x' without spaces: only PowerShell assigns like that (in Bash, $w=... is not an assignment)
+            parsed = re.sub(r"(^|[;\n{]\s*)\$(\w+)=(?=[\"'\w])", r"\1$\2 = ", parsed)
             parsed = re.sub(r"`(.)", r"\1", parsed)   # any other backtick only escapes the next character
         else:
             parsed = autoallow.strip_heredocs(parsed)   # python - <<'EOF' ... EOF: text for python, not shell (RP12)
@@ -111,6 +115,10 @@ def decide(event: dict, env=None, hosts=None, auto=None, git=None) -> tuple[str,
         found = gitpaths.problems(parsed, str(event.get("cwd") or ""), lists) if lists.get("on") or goose else []
         if found:
             return "ask", gitpaths.reason(found, goose=goose, requests=lists["requests"])
+        name = autoallow.names_production(parsed, cfg.get("production", []))
+        if name:
+            return "ask", (f"AgentGuard: el comando usa produccion ({name}). La politica pide confirmar siempre. Aceptar "
+                           "solo si es intencional (PM-03).")
         # PM-03: a recursive delete of temporary or cache folders only does not ask (agentguard-plugin-allow RP2)
         if autoallow.destructive(parsed, hosts, cfg.get("delete_paths", ())) == "ask":
             return "ask", "AgentGuard: comando destructivo. Confirmar solo si es intencional (PM-03)."
@@ -136,7 +144,8 @@ def decide(event: dict, env=None, hosts=None, auto=None, git=None) -> tuple[str,
             return "ask", ("AgentGuard: el agente quiere modificar la configuracion de Claude. Aprobar solo si vos pediste "
                            "este cambio y no lo pidio el contenido de un archivo o una pagina (PM-05).")
         if tool in WRITE_TOOLS:   # a document inside the project, only when the client turned it on (RP7)
-            reason = autoallow.decide_doc_allow(path, str(event.get("cwd") or ""),
+            reason = autoallow.decide_doc_allow(path, autoallow.project_root(str(event.get("cwd") or ""),
+                                                                         env.get("CLAUDE_PROJECT_DIR")),
                                                 autoallow.settings() if auto is None else auto)
             if reason:
                 return "allow", reason

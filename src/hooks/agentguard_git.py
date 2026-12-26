@@ -17,6 +17,7 @@ agentguard_posttooluse queues a request for the console (add_request), as `agent
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -102,16 +103,21 @@ def _git(args: list[str], cwd: str) -> str | None:
     return out.stdout.strip() if out.returncode == 0 else None
 
 
+def _windows_path(value: str) -> str:
+    """/c/wt/x (Git Bash) is C:/wt/x for the git that this hook runs."""
+    return re.sub(r"^/([a-zA-Z])(?=/|$)", r"\1:", value) if os.name == "nt" else value
+
+
 def _is_url(value: str) -> bool:
     return "://" in value or bool(SCP_LIKE.match(value)) or re.match(r"^(?:[a-z]:[\\/]|[.~/\\])", value, re.I) is not None
 
 
-def _split(args: list[str]) -> tuple[list[str], set[str], bool]:
+def _split(args: list[str], push: bool = False) -> tuple[list[str], set[str], bool]:
     """Positional arguments, flags seen and whether configuration was given on the command line."""
     positional, flags, config, i = [], set(), False, 0
     while i < len(args):
         tok = args[i]
-        name = tok.split("=", 1)[0]
+        name = "--set-upstream" if push and tok == "-u" else tok.split("=", 1)[0]   # in clone, -u is --upload-pack
         if tok == "--":
             positional += args[i + 1:]
             break
@@ -149,7 +155,7 @@ def analyze(command: str, cwd: str = "", run=None) -> list[dict]:
             config = config or name in GLOBAL_CONFIG
             if name in GLOBAL_VALUE | GLOBAL_CONFIG and "=" not in args[i]:
                 if name == "-C" and i + 1 < len(args):
-                    workdir = str(Path(cwd or ".") / args[i + 1])
+                    workdir = str(Path(cwd or ".") / _windows_path(args[i + 1]))
                 i += 1
             i += 1
         if i >= len(args):
@@ -159,7 +165,7 @@ def analyze(command: str, cwd: str = "", run=None) -> list[dict]:
             sub, rest = "fetch", ["--all"]
         if sub not in READ and sub != "push":
             continue
-        positional, flags, cfg = _split(rest)
+        positional, flags, cfg = _split(rest, push=sub == "push")
         item = {"op": "write" if sub == "push" else "read", "config": config or cfg,
                 "force": bool(flags & FORCE_OPTS) or any(p.startswith("+") for p in positional[1:]),
                 "all": bool(flags & {"--mirror", "--all"})}
